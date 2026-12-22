@@ -7,10 +7,12 @@
  * normal, saturating and clipped (mostly +-32767 / -32768, the int16 wrap-arounds of the CPU) channel amplitudes, per
  * batch five symbols of 273 PRB: two without RE map (one unit of the NPU), with a PTRS-like map, with the map of a DMRS
  * symbol of type 1 (every other RE) and a 3-RE one (the scalar tail of nr_compute_llr), each with its own phase error;
- * RX through the staging and, from alloc_host memory, in place (rxdataF-like rows of each antenna: the symbol without
- * map copied by the NPU, the others gathered by the module). Passes if every LLR is the CPU's (2 layers 16QAM: the
- * module avoiding the CPU's intermediate saturation, the bits the CPU gives |LLR| >= 16 with the CPU's sign for all but
- * 0.1%); reports the best and median time of 20 runs. Exit status 77 (skipped) without a usable NPU.
+ * RX through the staging and in place (rxdataF-like rows of each antenna, ending at an unreadable page). The LLRs of the
+ * first run, over the previous case's records and outputs, are checked as well as those of the last one: the NPU is not
+ * cache coherent, and repeated runs of one input would hide data left in a cache. Then the PUSCHs of a slot, a context
+ * each, in one flush, with new RX every time. Then random batches of 1 to 14 symbols, of two channel estimates and three RE
+ * maps, against their symbols run one by one: the symbols that share a channel window, and those that do not. Passes if
+ * every LLR is the CPU's; reports the best and median time of 20 runs. Exit status 77 (skipped) without a usable NPU.
  */
 
 #include <math.h>
@@ -18,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 #include "PHY/TOOLS/tools_defs.h"
 #include "nr_inner_rx_offload.h"
 #include "nr_channel_compensation.h"
@@ -32,7 +36,7 @@ void *nr_irx_staging(nr_irx_ctx_t *, int, int);
 int nr_irx_run(nr_irx_ctx_t *, const nr_irx_sym_t *, int, const nr_irx_params_t *);
 int nr_irx_submit(nr_irx_ctx_t *, const nr_irx_sym_t *, int, const nr_irx_params_t *);
 int nr_irx_flush(nr_irx_ctx_t *const *, int, int *);
-void *nr_irx_alloc_host(size_t);
+int nr_irx_register_host(const void *, size_t);
 
 static uint64_t rs;
 static double urand(void)
@@ -64,7 +68,9 @@ static int16_t clip16(double x)
   return (int16_t)lrint(fmax(-32768, fmin(32767, x)));
 }
 
+#ifndef NRE
 #define NRE (273 * 12)
+#endif
 #define FFT 4096 // rxdataF row of a symbol: the allocation from RE 0
 #define NS 5 // symbols per batch
 #define NRUN 20
@@ -75,6 +81,18 @@ static void *zalloc(size_t bytes) // the CPU kernels load whole aligned vectors
   void *p = aligned_alloc(64, (bytes + 63) & ~(size_t)63);
   memset(p, 0, bytes);
   return p;
+}
+
+// bytes ending at an unreadable page: a read past them faults
+static void *guarded_alloc(size_t bytes)
+{
+  const size_t pg = sysconf(_SC_PAGESIZE), n = (bytes + pg - 1) / pg * pg;
+  char *p = mmap(NULL, n + pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED || mprotect(p + n, pg, PROT_NONE) != 0) {
+    perror("guarded_alloc");
+    exit(1);
+  }
+  return p + n - bytes;
 }
 
 // the production 2-layer chain of symbol s into cwr (rx [nb_rx][stride], ch [2][nb_rx][stride], map: allocation RE of
@@ -159,14 +177,15 @@ int main(void)
         *mb = aligned_alloc(64, sizeof(c16_t) * stride), *mc = aligned_alloc(64, sizeof(c16_t) * stride);
   int16_t *ref = aligned_alloc(64, NS * llr_max * 2), *cw = malloc(NS * llr_max * 2), *scr16 = aligned_alloc(64, llr_max * 2),
           *scratch = aligned_alloc(64, (stride + 32) * 8 * 2);
-  // rxdataF of 4 antennas in alloc_host memory
+  // rxdataF of 4 antennas, up to the last RE of the last symbol
+  const size_t rxd_len = (NS - 1) * FFT + lens[NS - 1];
   c16_t *rxd[4];
   for (int a = 0; a < 4; a++)
-    rxd[a] = nr_irx_alloc_host(NS * FFT * sizeof(c16_t));
-  const int nmode = rxd[3] ? 2 : 1;
+    rxd[a] = guarded_alloc(rxd_len * sizeof(c16_t));
+  const int nmode = nr_irx_register_host(rxd[0], rxd_len * sizeof(c16_t)) == 0 ? 2 : 1;
   c16_t *rxtmp = zalloc(sizeof(c16_t) * NS * 4 * stride);
   int fails = 0;
-  for (int mode = 0; mode < 1; mode++)
+  for (int mode = 0; mode < nmode; mode++)
   for (int nl = 1; nl <= 1; nl++)
    for (int qm = 2; qm <= 8; qm += 2)
     for (int nb_rx = selected_rx ? selected_rx : 1;
@@ -295,7 +314,11 @@ int main(void)
             {.nb_layers = nl, .nb_rx = nb_rx, .mod_order = qm, .detector = NR_IRX_DET_LBEST, .output_shift = shift};
         // best and median of NRUN runs: the NPU's clock follows its load
         double tg[NRUN], cg[NRUN];
-        int r = 0;
+        memset(cw, 0x5a, NS * llr_max * 2);
+        int r = nr_irx_run(x, sym, NS, &p);
+        long first = 0;
+        for (int k = 0; k < NS; k++)
+          first += memcmp(sym[k].llr_cw, ref + k * llr_max, (size_t)sym[k].length * qm * 2) != 0;
         for (int it = 0; it < NRUN && r == 0; it++) {
           const double t0 = now(), c0 = cpu_now();
           r = nr_irx_run(x, sym, NS, &p);
@@ -318,7 +341,7 @@ int main(void)
           nllr += sym[k].length * nl * qm;
         }
         printf("%s %d layer%s Qm %d %d rx amp %5.0f shift %2d: %s%ld/%zu LLRs differ, %ld signs | run %.0f us, median %.0f us "
-               "(CPU %.0f / %.0f us)\n",
+               "(CPU %.0f / %.0f us)%s\n",
                mode ? "in place" : "staging ",
                nl,
                nl > 1 ? "s" : "",
@@ -333,10 +356,160 @@ int main(void)
                tg[0] * 1e6,
                tg[NRUN / 2] * 1e6,
                cg[0] * 1e6,
-               cg[NRUN / 2] * 1e6);
+               cg[NRUN / 2] * 1e6,
+               first ? " FIRST RUN DIFFERS" : "");
         // 2-layer 16QAM: the module's metrics avoid the CPU's intermediate saturation (BLER-validated, see nr_irx_aie_kernel.cc)
-        fails += r != 0 || (approx ? flip * 1000 > (long)nllr : diff != 0);
+        fails += r != 0 || first != 0 || (approx ? flip * 1000 > (long)nllr : diff != 0);
       }
+
+  // the PUSCHs of a slot (modulation, Rx and sizes mixed) in one flush: the LLRs of each context's own run, which the
+  // cases above check against the CPU
+  {
+    const struct {
+      int qm, nb_rx, nre;
+    } cf[NB] = {{8, 4, NRE}, {4, 4, NRE / 3}, {6, 2, 5 * 12}, {2, 1, NRE < 25 * 12 ? NRE : 25 * 12}};
+    nr_irx_ctx_t *xs[NB];
+    nr_irx_sym_t sym[NB][NS];
+    nr_irx_params_t pb[NB];
+    int16_t *cwb = malloc(NB * NS * llr_max * 2), *one = malloc(NB * NS * llr_max * 2);
+    double t1[NRUN], tb[NRUN], cb[NRUN];
+    int r = 0, ret[NB];
+    long diff = 0;
+    for (int b = 0; b < NB; b++) {
+      xs[b] = nr_irx_acquire();
+      if (!xs[b])
+        return 1;
+    }
+    for (int it = 0; it < NRUN && r == 0; it++) {
+      for (int b = 0; b < NB; b++) {
+        nr_irx_ctx_t *x = xs[b];
+        c16_t *ch = nr_irx_staging(x, 0, NR_IRX_STAGING_CH);
+        for (int a = 0; a < cf[b].nb_rx; a++)
+          for (int i = 0; i < cf[b].nre; i++)
+            ch[(size_t)a * stride + i] = (c16_t){clip16(gauss() * 3000), clip16(gauss() * 3000)};
+        uint32_t bit = 0;
+        for (int k = 0; k < NS; k++) {
+          const uint32_t want = (const uint32_t[]){cf[b].nre, cf[b].nre, cf[b].nre, cf[b].nre / 2, 3}[k];
+          uint16_t *map = nr_irx_staging(x, k, NR_IRX_STAGING_REMAP);
+          uint32_t len = 0;
+          for (uint32_t i = 0; i < (uint32_t)cf[b].nre && len < want; i++)
+            if (k == 2 ? i % 25 != 3 : k == 3 ? (i & 1) == 1 : 1)
+              map[len++] = i;
+          c16_t *rx = nr_irx_staging(x, k, NR_IRX_STAGING_RX);
+          for (int a = 0; a < cf[b].nb_rx; a++)
+            for (uint32_t i = 0; i < len; i++)
+              rx[(size_t)a * stride + i] = (c16_t){clip16(gauss() * 3000), clip16(gauss() * 3000)};
+          sym[b][k] = (nr_irx_sym_t){.rxF = rx,
+                                     .chF = ch,
+                                     .re_map = k < 2 ? NULL : map,
+                                     .scramble = nr_irx_staging(x, 0, NR_IRX_STAGING_SCRAMBLE),
+                                     .scramble_offset = bit,
+                                     .llr_cw = cwb + (b * NS + k) * llr_max,
+                                     .length = len,
+                                     .stride = stride,
+                                     .ch_stride = stride,
+                                     .cpe = cpes[k]};
+          bit += len * cf[b].qm;
+        }
+        memcpy(nr_irx_staging(x, 0, NR_IRX_STAGING_SCRAMBLE), bits, (bit + 31) / 32 * 4);
+        pb[b] = (nr_irx_params_t){.nb_layers = 1,
+                                  .nb_rx = cf[b].nb_rx,
+                                  .mod_order = cf[b].qm,
+                                  .detector = NR_IRX_DET_LBEST,
+                                  .output_shift = 8};
+      }
+      // the flush first: nothing of these inputs has gone through the module yet
+      memset(cwb, 0x5a, NB * NS * llr_max * 2);
+      const double t0 = now(), c0 = cpu_now();
+      for (int b = 0; b < NB && r == 0; b++)
+        r = nr_irx_submit(xs[b], sym[b], NS, &pb[b]);
+      r = r ? r : nr_irx_flush(xs, NB, ret);
+      tb[it] = now() - t0;
+      cb[it] = cpu_now() - c0;
+      memcpy(one, cwb, NB * NS * llr_max * 2);
+      memset(cwb, 0x5a, NB * NS * llr_max * 2);
+      const double t2 = now();
+      for (int b = 0; b < NB && r == 0; b++)
+        r = nr_irx_run(xs[b], sym[b], NS, &pb[b]);
+      t1[it] = now() - t2;
+      for (size_t i = 0; i < NB * NS * llr_max; i++) // the codeword around the LLRs too
+        diff += one[i] != cwb[i];
+    }
+    for (int b = 0; b < NB; b++)
+      nr_irx_release(xs[b]);
+    qsort(t1, NRUN, sizeof(double), cmpd);
+    qsort(tb, NRUN, sizeof(double), cmpd);
+    qsort(cb, NRUN, sizeof(double), cmpd);
+    printf("%d PUSCHs, new RX per run: %s%ld LLRs differ | one by one median %.0f us, one flush median %.0f us (CPU %.0f us)\n",
+           NB,
+           r ? "RUN FAILED " : "",
+           diff,
+           t1[NRUN / 2] * 1e6,
+           tb[NRUN / 2] * 1e6,
+           cb[NRUN / 2] * 1e6);
+    fails += r != 0 || diff != 0;
+    free(one);
+    free(cwb);
+  }
+
+  // random batches: every symbol as when it runs alone, a batch without any window to share
+  {
+    nr_irx_ctx_t *x = nr_irx_acquire();
+    if (!x)
+      return 1;
+    const size_t cwl = NR_IRX_MAX_SYM * llr_max;
+    int16_t *all = malloc(cwl * 2), *one = malloc(cwl * 2);
+    long diff = 0;
+    int r = 0, nbatch = 60;
+    for (int b = 0; b < nbatch && r == 0; b++) {
+      const int nsym = 1 + (int)(urand() * NR_IRX_MAX_SYM), qm = 2 + 2 * (int)(urand() * 4), nb_rx = 1 << (int)(urand() * 3);
+      const uint32_t nre = 12 * (1 + (uint32_t)(urand() * (NRE / 12)));
+      for (int c = 0; c < 2; c++) {
+        c16_t *ch = nr_irx_staging(x, c, NR_IRX_STAGING_CH);
+        for (size_t i = 0; i < (size_t)nb_rx * stride; i++)
+          ch[i] = (c16_t){clip16(gauss() * 3000), clip16(gauss() * 3000)};
+      }
+      memcpy(nr_irx_staging(x, 0, NR_IRX_STAGING_SCRAMBLE), bits, NS * llr_max / 8);
+      nr_irx_sym_t sym[NR_IRX_MAX_SYM];
+      for (int k = 0; k < nsym; k++) {
+        const int kind = (int)(urand() * 5); // 0: PTRS-like, 1: DMRS-like, else no map
+        uint16_t *map = nr_irx_staging(x, k, NR_IRX_STAGING_REMAP);
+        uint32_t len = 0;
+        for (uint32_t i = 0; i < nre; i++)
+          if (kind == 0 ? i % 25 != 3 : kind == 1 ? (i & 1) == 1 : 1)
+            map[len++] = i;
+        c16_t *rx = nr_irx_staging(x, k, NR_IRX_STAGING_RX);
+        for (size_t i = 0; i < (size_t)nb_rx * stride; i++)
+          rx[i] = (c16_t){clip16(gauss() * 3000), clip16(gauss() * 3000)};
+        sym[k] = (nr_irx_sym_t){.rxF = rx,
+                                .chF = nr_irx_staging(x, urand() < 0.5, NR_IRX_STAGING_CH),
+                                .re_map = kind < 2 ? map : NULL,
+                                .scramble = nr_irx_staging(x, 0, NR_IRX_STAGING_SCRAMBLE),
+                                .scramble_offset = (uint32_t)(urand() * 1000),
+                                .llr_cw = all + k * llr_max,
+                                .length = len,
+                                .stride = stride,
+                                .ch_stride = stride,
+                                .cpe = cpes[k % NS]};
+      }
+      const nr_irx_params_t p =
+          {.nb_layers = 1, .nb_rx = nb_rx, .mod_order = qm, .detector = NR_IRX_DET_LBEST, .output_shift = 8};
+      memset(all, 0x5a, cwl * 2);
+      memset(one, 0x5a, cwl * 2);
+      r = nr_irx_run(x, sym, nsym, &p);
+      for (int k = 0; k < nsym && r == 0; k++) {
+        sym[k].llr_cw = one + k * llr_max;
+        r = nr_irx_run(x, &sym[k], 1, &p);
+      }
+      for (size_t i = 0; i < cwl; i++)
+        diff += all[i] != one[i];
+    }
+    nr_irx_release(x);
+    printf("%d random batches: %s%ld LLRs differ from the symbols one by one\n", nbatch, r ? "RUN FAILED " : "", diff);
+    fails += r != 0 || diff != 0;
+    free(all);
+    free(one);
+  }
 
   nr_irx_shutdown();
   puts(fails ? "FAILED compact modulation test" : "PASSED compact modulation test");

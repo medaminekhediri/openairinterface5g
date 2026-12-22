@@ -59,7 +59,7 @@ constexpr uint32_t OUTW = NR_IRX_AIE_OUT(NRX) / 2; // LLR words per chunk
 constexpr uint32_t PAD = 4 * NRX * W; // words past each staging region a window or chunk may read
 constexpr uint32_t ZERO = 2 * NRX * W + 64; // the filler chunks' records and windows, the copies' padding
 constexpr uint32_t LB = 256; // loopback copy element (nr_irx_aie.py)
-constexpr int MAX_COL = 4;
+constexpr int MAX_COL = 8;
 
 // streams of a column: records, windows, LLRs; the RX copy out of rxdataF and into the staging (shim COLS + column)
 enum { S_RX = 0, S_CH, S_OUT, S_LBI, S_LBO, S_N };
@@ -245,7 +245,8 @@ static bool parse_template(const std::vector<uint32_t> &v, design &d)
   d.h0 = v[0];
   d.h1 = v[1];
   int s = 0;
-  const int n = g.cols * S_N;
+  const bool staging_only = g.cols == 8;
+  const int n = g.cols * (staging_only ? 3 : S_N);
   d.ctrl_id = 0;
   for (size_t i = 4, op = 0; op < v[2] && i < v.size(); op++) {
     const uint32_t code = v[i] & 0xff;
@@ -254,7 +255,13 @@ static bool parse_template(const std::vector<uint32_t> &v, design &d)
       if (s < n && r >= 0x1D204 && r <= 0x1D21C && (r & 4)) {
         const uint32_t o = r - 0x1D204;
         const int C = g.cols, col = s < 2 * C ? s / 2 : s % C;
-        const int st = s < 2 * C ? s % 2 : s < 3 * C ? S_LBI : s < 4 * C ? S_OUT : S_LBO;
+        int st;
+        if (s < 2 * C)
+          st = s % 2;  // RX, then channel estimates, for each column
+        else if (staging_only)
+          st = S_OUT;  // final eight pushes are LLR outputs
+        else
+          st = s < 3 * C ? S_LBI : s < 4 * C ? S_OUT : S_LBO;
         d.c[col][st] = (chan){(int)(a >> 25), o >= 0x10 ? MM2S : S2MM, (int)((o & 0xf) / 8)};
         s++;
       }
@@ -328,7 +335,9 @@ static design *open_device(void)
     return g.cur ? &g.dsg[g.cur] : use_design(1);
   g.cols = env_int("NR_IRX_AIE_COLS", 4);
   g.rows = env_int("NR_IRX_AIE_ROWS", 4);
-  if (g.cols < 1 || g.cols > MAX_COL || g.rows < 1 || g.rows > 4)
+  const bool original_layout = g.cols >= 1 && g.cols <= 4 && g.rows >= 1 && g.rows <= 4;
+  const bool eight_by_two = g.cols == 8 && g.rows == 2;
+  if (!original_layout && !eight_by_two)
     return NULL;
   try {
     g.dev = xrt::device(0);
@@ -344,6 +353,8 @@ static design *open_device(void)
 // none by default: staging copies cost less than the loopback copy (README §6.4)
 static size_t arena_size(void)
 {
+  if (g.cols == 8)
+    return 0;
   if (!g.arena_h)
     g.arena_bytes = (size_t)env_int("NR_IRX_AIE_ARENA_MB", 0) << 20;
   return g.arena_bytes;
@@ -639,7 +650,7 @@ static int build_txn(const design &d, plan &P, size_t cap, int ncopy)
   for (size_t i = 0; i < v.size(); i++) {
     const task &k = v[i];
     const chan &c = d.c[k.col][k.s];
-    if ((int)i == ncopy) // the copies done
+    if (ncopy > 0 && (int)i == ncopy)
       for (int col = 0; col < g.cols; col++)
         for (int st = S_LBI; st <= S_LBO; st++)
           while (!qref(d.c[col][st]).q.empty())
@@ -689,10 +700,12 @@ static int build_txn(const design &d, plan &P, size_t cap, int ncopy)
     qq.q.push_back({(int)i, bd});
   }
   // the copies (when nothing else), the inputs, then the LLRs
-  for (int col = 0; col < g.cols; col++)
-    for (int st = S_LBI; st <= S_LBO; st++)
-      while (!qref(d.c[col][st]).q.empty())
-        sync_oldest(d.c[col][st]);
+  if (ncopy > 0) {
+    for (int col = 0; col < g.cols; col++)
+      for (int st = S_LBI; st <= S_LBO; st++)
+        while (!qref(d.c[col][st]).q.empty())
+          sync_oldest(d.c[col][st]);
+  }
   for (int pass = 0; pass < 2; pass++)
     for (int col = 0; col < g.cols; col++)
       for (int s = 0; s < S_N; s++)
