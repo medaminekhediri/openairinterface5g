@@ -1,3 +1,7 @@
+/*
+ * SPDX-License-Identifier: LicenseRef-CSSL-1.0
+ */
+
 #include <stdint.h>
 #include <aie_api/aie.hpp>
 #include "nr_irx_aie_rec.h"
