@@ -27,8 +27,7 @@ NL = int(sys.argv[2])  # 12: both receivers (nr_irx_aie_kernel chooses per chunk
 NLW = 2 if NL == 12 else NL  # layers of the channel window
 COLS = int(sys.argv[3])
 ROWS = int(sys.argv[4])
-staging_only = COLS == 8 and ROWS in (2, 4)
-assert staging_only or (1 <= COLS <= 4 and 1 <= ROWS <= 4)
+assert 1 <= COLS <= 4 and 1 <= ROWS <= 4  # the window splits use the memtiles of columns COLS..2 COLS - 1
 T = 256 if NRX <= 4 else 128  # REs per chunk
 W = T + 32  # channel window per chunk (the REs of the chunk and the PTRS REs between them)
 REC = (NRX + 1) * T  # chunk record (int32 words): RX rows, then the control row
@@ -74,14 +73,12 @@ def split(of, n, size, t, name, mem):
 
 
 cols = []
-loopbacks = []
 workers = []
 for c in range(COLS):
     rec = ObjectFifo(w32(ROWS * REC), name=f"rx{c}", depth=2)
     recs = split(rec, ROWS, REC, rec_t, f"rec{c}", Tile(c, 1))
     ch = ObjectFifo(w32(ROWS * CH), name=f"ch{c}", depth=2)
-    channel_col = c if staging_only else COLS + c
-    chs = split(ch, ROWS, CH, ch_t, f"win{c}", Tile(channel_col, 1))
+    chs = split(ch, ROWS, CH, ch_t, f"win{c}", Tile(COLS + c, 1))
     out = ObjectFifo(w16(ROWS * OUT), name=f"out{c}", depth=2)
     if ROWS == 1:
         outs = [out]
@@ -94,30 +91,23 @@ for c in range(COLS):
         workers.append(Worker(core, [recs[r].cons(), chs[r].cons(), outs[r].prod(), kern], placement=Tile(c, 2 + r),
                               stack_size=0x1000 if NL == 1 else 0x1A00))
     # the RX copy from rxdataF into the staging: shim COLS + c, its memtile and back
-    cols.append((rec, ch, out, Tile(c, 0)))
-    if not staging_only:
-        lb = ObjectFifo(w32(LB), name=f"lb{c}", depth=2)
-        lbo = lb.cons().forward(placement=Tile(COLS + c, 1), name=f"lbo{c}")
-        loopbacks.append((lb, lbo, Tile(COLS + c, 0)))
+    lb = ObjectFifo(w32(LB), name=f"lb{c}", depth=2)
+    lbo = lb.cons().forward(placement=Tile(COLS + c, 1), name=f"lbo{c}")
+    cols.append((rec, ch, out, Tile(c, 0), lb, lbo, Tile(COLS + c, 0)))
 
 rt = Runtime()
 with rt.sequence(w32(STAGE), w16(NOUT), w32(STAGE)) as (stage, outb, rxdata):
     rt.start(*workers)
     tap = lambda n: TensorAccessPattern((STAGE,), 0, [1, 1, 1, n], [0, 0, 0, 1])
-    for rec, ch, out, shim in cols:
+    for rec, ch, out, shim, lb, lbo, lshim in cols:
         rt.fill(rec.prod(), stage, tap=tap(ROWS * REC), placement=shim, wait=True)
         rt.fill(ch.prod(), stage, tap=tap(ROWS * CH), placement=shim, wait=True)
-
-    for lb, lbo, lshim in loopbacks:
+    for rec, ch, out, shim, lb, lbo, lshim in cols:
         rt.fill(lb.prod(), rxdata, tap=tap(LB), placement=lshim, wait=True)
-
-    for rec, ch, out, shim in cols:
-        out_tap = TensorAccessPattern(
-            (NOUT,), 0, [1, 1, 1, ROWS * OUT], [0, 0, 0, 1]
-        )
-        rt.drain(out.cons(), outb, tap=out_tap, placement=shim, wait=True)
-
-    for lb, lbo, lshim in loopbacks:
+    for rec, ch, out, shim, lb, lbo, lshim in cols:
+        rt.drain(out.cons(), outb, tap=TensorAccessPattern((NOUT,), 0, [1, 1, 1, ROWS * OUT], [0, 0, 0, 1]), placement=shim,
+                 wait=True)
+    for rec, ch, out, shim, lb, lbo, lshim in cols:
         rt.drain(lbo.cons(), stage, tap=tap(LB), placement=lshim, wait=True)
 
 print(Program(NPU2(), rt).resolve_program(SequentialPlacer()))
