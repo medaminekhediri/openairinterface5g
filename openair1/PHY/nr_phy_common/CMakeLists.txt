@@ -129,9 +129,10 @@ if (ENABLE_PHY_OPENCL)
   endforeach()
 endif()
 
-# AIE inner-RX offload module (nr_inner_rx_offload.h, --loader.inner_rx.shlibversion _aie): the single-layer and the
-# 2-layer QPSK / 16QAM receivers on the XDNA NPU of Ryzen AI (gpu/aie/README.md). The NPU binaries (nr_irx_aie/irx<nrx>l<layers>c<cols>r<rows>.xclbin and the
-# instruction stream aiecc generates with it) are built with mlir-aie (IRON + Peano) from AIE_MLIR_AIE_DIR, a checkout set up with utils/quick_setup.sh.
+# AIE inner-RX offload module (nr_inner_rx_offload.h, --loader.inner_rx.shlibversion _aie): the single-layer receiver on
+# the XDNA NPU of Ryzen AI (gpu/aie/README.md). The NPU binaries (nr_irx_aie/shared_ch_4rx.xclbin and the instruction
+# stream aiecc generates with it) are built with mlir-aie (IRON + Peano) from AIE_MLIR_AIE_DIR, a checkout set up with
+# utils/quick_setup.sh.
 add_boolean_option(ENABLE_PHY_AIE OFF "Build the AIE (Ryzen AI NPU) NR inner-RX offload module" OFF)
 if (ENABLE_PHY_AIE)
   find_path(XRT_INCLUDE_DIR NAMES xrt/xrt_kernel.h HINTS /usr/include /opt/xilinx/xrt/include)
@@ -152,32 +153,20 @@ if (ENABLE_PHY_AIE)
   set_target_properties(inner_rx_aie PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
   set(AIE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/gpu/aie)
   set(AIE_OUT ${CMAKE_BINARY_DIR}/nr_irx_aie)
-  set(AIE_NRX 4)
-  # one design per number of layers (12: both receivers in one design, chosen per chunk) and per array of cores: columns x
-  # rows (NR_IRX_AIE_COLS / ROWS)
-  set(AIE_ARRAYS 1x1 4x1 4x4)
-  set(AIE_BIN)
-  foreach(l 1 2 12)
-    foreach(a ${AIE_ARRAYS})
-      string(REPLACE "x" "r" ar ${a})
-      set(d irx${AIE_NRX}l${l}c${ar})
-      list(APPEND AIE_BIN ${AIE_OUT}/${d}.xclbin ${AIE_OUT}/${d}_insts.bin)
-    endforeach()
-  endforeach()
-  string(REPLACE ";" " " AIE_ARRAYS_ARG "${AIE_ARRAYS}")
+  set(AIE_BIN ${AIE_OUT}/shared_ch_4rx.xclbin ${AIE_OUT}/shared_ch_4rx_insts.bin)
+  # --dynamic-objFifos: the cores acquire a variable number of records per channel window
   add_custom_command(OUTPUT ${AIE_BIN}
                      COMMAND ${CMAKE_COMMAND} -E make_directory ${AIE_OUT}
                      COMMAND bash -c "set -e; source ${AIE_MLIR_AIE_DIR}/ironenv/bin/activate; \
 source ${AIE_MLIR_AIE_DIR}/utils/env_setup.sh > /dev/null; cd ${AIE_OUT}; \
-for l in 1 2 12; do opt=-O2; [ $l = 12 ] && opt=-Os; \
-$PEANO_INSTALL_DIR/bin/clang++ $opt --target=aie2p-none-unknown-elf -std=c++20 -DNRX=${AIE_NRX} -DNL=$l \
+$PEANO_INSTALL_DIR/bin/clang++ -O2 --target=aie2p-none-unknown-elf -std=c++20 -DNRX=4 -DNL=1 \
 -I${AIE_SRC} -I$MLIR_AIE_INSTALL_DIR/include -I$MLIR_AIE_INSTALL_DIR/aie_runtime_lib/AIE2P -Wno-attributes \
--c ${AIE_SRC}/nr_irx_aie_kernel.cc -o nr_irx_aie_kernel_${AIE_NRX}l$l.o; \
-for a in ${AIE_ARRAYS_ARG}; do c=$(echo $a | cut -dx -f1); r=$(echo $a | cut -dx -f2); d=irx${AIE_NRX}l$l''c$c''r$r; \
-python3 ${AIE_SRC}/nr_irx_aie.py ${AIE_NRX} $l $c $r > $d.mlir; \
+-Wno-deprecated-declarations -c ${AIE_SRC}/compact_kernel.cc -o compact.o; \
+python3 ${AIE_SRC}/nr_irx_aie.py > shared_ch_4rx.mlir; \
 aiecc.py --dynamic-objFifos --aie-generate-xclbin --aie-generate-npu-insts --no-xchesscc --no-xbridge \
---xclbin-name=$d.xclbin --npu-insts-name=$d''_insts.bin $d.mlir > $d.log 2>&1; done; done"
-                     DEPENDS ${AIE_SRC}/nr_irx_aie.py ${AIE_SRC}/nr_irx_aie_kernel.cc ${AIE_SRC}/nr_irx_aie_rec.h
+--xclbin-name=shared_ch_4rx.xclbin --npu-insts-name=shared_ch_4rx_insts.bin shared_ch_4rx.mlir > shared_ch_4rx.log 2>&1"
+                     DEPENDS ${AIE_SRC}/nr_irx_aie.py ${AIE_SRC}/compact_kernel.cc ${AIE_SRC}/nr_irx_aie_kernel.cc
+                             ${AIE_SRC}/nr_irx_aie_rec.h
                      COMMENT "inner_rx_aie: NPU binaries (mlir-aie)"
                      VERBATIM)
   add_custom_target(inner_rx_aie_npu DEPENDS ${AIE_BIN})

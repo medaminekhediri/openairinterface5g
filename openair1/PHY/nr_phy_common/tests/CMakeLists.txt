@@ -50,8 +50,7 @@ if (ENABLE_PHY_OPENCL AND NR_LBEST_F16_FLAGS)
   set_tests_properties(test_irx_cl PROPERTIES SKIP_RETURN_CODE 77 LABELS "opencl")
 endif()
 
-# AIE inner-RX module against the production CPU receivers (1 layer and 2-layer QPSK bit-exact, 2-layer 16QAM by sign
-# agreement); skipped without a usable NPU
+# AIE inner-RX module against the production CPU receiver, bit-exact; skipped without a usable NPU
 if (ENABLE_PHY_AIE)
   add_executable(test_irx_aie test_irx_aie.c $<TARGET_OBJECTS:inner_rx_aie_obj>)
   target_include_directories(test_irx_aie PRIVATE ../inc/)

@@ -1,24 +1,14 @@
 /*
  * SPDX-License-Identifier: LicenseRef-CSSL-1.0
- *
- * AIE tile kernels of the inner-RX module (nr_irx_aie.cpp) on one chunk of up to NRX_T REs of a symbol, ports of
- * nr_irx_int.cl bit-exact with the CPU except the 2-layer 16QAM metric, which avoids the CPU's intermediate saturation
- * (BLER-identical, see qam16_shift). Built with -DNRX=<antennas> and -DNL=<layers>: NL 1, the single-layer receiver
- * (nr_inner_rx_1layer: the MRC of nr_channel_compensation, the LLRs of nr_compute_llr, descrambling); NL 2, the 2-layer
- * QPSK / 16QAM receiver (nr_inner_rx_2layer_int: the compensation of nr_channel_compensation, the exact ML of
- * nr_qpsk_llr_2layer / nr_qam16_llr_2layer as nr_compute_ML_llr runs it, layer demap, descrambling); NL 12, both, the
- * entry point nr_irx_aie_kernel choosing per chunk (NR_IRX_AIE_2L), built with -Os to fit the 16 KB of program memory
- * (hence the run-time antenna and modulation loops of the shared front ends, and one scratch buffer for both receivers).
- *
- * Vectors of 32 REs, real and imaginary parts apart. The int16 semantics of the CPU: pmaddwd sums in the acc32
- * accumulators (32-bit, wrapping), shifts as floor-rounded, saturating shift-round-saturate, wrapping int16 adds and
- * negations; mulhrs as a bias of 2^14 accumulated before the floor shift by 15; pmulhw as the floor shift by 16, psllw by
- * wrapping adds, pabsw (|-32768| = -32768) as a wrapping negation.
  */
 
 #include <stdint.h>
 #include <aie_api/aie.hpp>
 #include "nr_irx_aie_rec.h"
+
+#ifndef IRX_PACKED_CH_STRIDE
+#define IRX_PACKED_CH_STRIDE NRX_W
+#endif
 
 #define NRG_QAM16_N1 20724
 #define NRG_QAM64_N1 20225
@@ -43,7 +33,6 @@ alignas(64) static int32_t chg[NL_MAX * NRX * NRX_T];
 #if WITH_1L
 // MRC output and magnitudes of the chunk, for the scalar LLRs of the symbol's tail REs
 #if NL == 12
-// the 1-layer scratch and the 2-layer 16QAM one are never in use at once: one buffer (data memory)
 alignas(64) static int16_t scratch_s[5 * NRX_T];
 static int16_t (*const comp_s)[NRX_T] = (int16_t (*)[NRX_T])scratch_s;
 static int16_t (*const mag_s)[NRX_T] = (int16_t (*)[NRX_T])(scratch_s + 2 * NRX_T);
@@ -114,18 +103,18 @@ __attribute__((noinline)) static const int16_t *chunk_channel(const nr_irx_aie_h
                                                               int *cs)
 {
   const int n = h->n;
-  *cs = NRX_W;
+  *cs = IRX_PACKED_CH_STRIDE;
   if (h->flags & NR_IRX_AIE_STEP2) {
     for (int r = 0; r < rows; r++)
       for (int l = 0; l < n; l += 16) {
-        const int32_t *c = chw + r * NRX_W + 2 * l;
+        const int32_t *c = chw + r * IRX_PACKED_CH_STRIDE + 2 * l;
         aie::store_v(&chg[r * NRX_T + l], aie::interleave_unzip(aie::load_v<16>(c), aie::load_v<16>(c + 16), 1).first);
       }
   } else if (!(h->flags & NR_IRX_AIE_CONTIG)) {
     for (int l = 0; l < n; l++) {
       const int32_t *c = chw + map[l] - h->ch_base;
       for (int r = 0; r < rows; r++)
-        chg[r * NRX_T + l] = c[r * NRX_W];
+        chg[r * NRX_T + l] = c[r * IRX_PACKED_CH_STRIDE];
     }
   } else {
     return (const int16_t *)chw;
@@ -634,9 +623,16 @@ extern "C" void nr_irx_aie_2layer(int32_t *rec, int32_t *chw, int16_t *out)
 #endif
 
 #if NL == 12
-extern "C" void nr_irx_aie_kernel(int32_t *rec, int32_t *chw, int16_t *out)
+extern "C" void nr_irx_aie_packed(int32_t *packed, int16_t *out)
 {
-  const nr_irx_aie_hdr_t *h = (const nr_irx_aie_hdr_t *)(rec + NR_IRX_AIE_OFF_HDR(NRX));
+  // Recover the two inputs from one packed buffer
+  int32_t *rec = packed;
+  int32_t *chw = packed + (NRX + 1) * NRX_T;
+
+  // Original receiver logic
+  const nr_irx_aie_hdr_t *h =
+      (const nr_irx_aie_hdr_t *)(rec + NR_IRX_AIE_OFF_HDR(NRX));
+
   if (h->flags & NR_IRX_AIE_2L)
     nr_irx_aie_2layer(rec, chw, out);
   else
