@@ -129,10 +129,10 @@ if (ENABLE_PHY_OPENCL)
   endforeach()
 endif()
 
-# AIE inner-RX offload module (nr_inner_rx_offload.h, --loader.inner_rx.shlibversion _aie): the single-layer receiver on
-# the XDNA NPU of Ryzen AI (gpu/aie/README.md). The NPU binaries (nr_irx_aie/shared_ch_4rx.xclbin and the instruction
-# stream aiecc generates with it) are built with mlir-aie (IRON + Peano) from AIE_MLIR_AIE_DIR, a checkout set up with
-# utils/quick_setup.sh.
+# AIE inner-RX offload module (nr_inner_rx_offload.h, --loader.inner_rx.shlibversion _aie): the single-layer receiver and the
+# 2-layer QPSK / 16QAM one on the XDNA NPU of Ryzen AI (gpu/aie_inner_rx/README.md). The NPU binaries
+# (nr_irx_aie/nr_irx_aie.xclbin and the instruction stream aiecc generates with it) are built with mlir-aie (IRON + Peano)
+# from AIE_MLIR_AIE_DIR, a checkout set up with utils/quick_setup.sh.
 add_boolean_option(ENABLE_PHY_AIE OFF "Build the AIE (Ryzen AI NPU) NR inner-RX offload module" OFF)
 if (ENABLE_PHY_AIE)
   find_path(XRT_INCLUDE_DIR NAMES xrt/xrt_kernel.h HINTS /usr/include /opt/xilinx/xrt/include)
@@ -145,28 +145,27 @@ if (ENABLE_PHY_AIE)
     message(FATAL_ERROR "ENABLE_PHY_AIE requires AIE_MLIR_AIE_DIR=<mlir-aie checkout with ironenv>")
   endif()
   # objects of the module and of its test (tests/test_irx_aie.c)
-  add_library(inner_rx_aie_obj OBJECT gpu/aie/nr_irx_aie.cpp)
-  target_include_directories(inner_rx_aie_obj PRIVATE inc/ gpu/aie ${OPENAIR_DIR} ${XRT_INCLUDE_DIR})
+  add_library(inner_rx_aie_obj OBJECT gpu/aie_inner_rx/nr_irx_aie.cpp)
+  target_include_directories(inner_rx_aie_obj PRIVATE inc/ gpu/aie_inner_rx ${OPENAIR_DIR} ${XRT_INCLUDE_DIR})
   set_target_properties(inner_rx_aie_obj PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 20)
   add_library(inner_rx_aie MODULE $<TARGET_OBJECTS:inner_rx_aie_obj>)
   target_link_libraries(inner_rx_aie PRIVATE ${XRT_COREUTIL_LIB})
   set_target_properties(inner_rx_aie PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
-  set(AIE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/gpu/aie)
+  set(AIE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/gpu/aie_inner_rx)
   set(AIE_OUT ${CMAKE_BINARY_DIR}/nr_irx_aie)
-  set(AIE_BIN ${AIE_OUT}/shared_ch_4rx.xclbin ${AIE_OUT}/shared_ch_4rx_insts.bin)
+  set(AIE_BIN ${AIE_OUT}/nr_irx_aie.xclbin ${AIE_OUT}/nr_irx_aie_insts.bin)
   # --dynamic-objFifos: the cores acquire a variable number of records per channel window
   add_custom_command(OUTPUT ${AIE_BIN}
                      COMMAND ${CMAKE_COMMAND} -E make_directory ${AIE_OUT}
                      COMMAND bash -c "set -e; source ${AIE_MLIR_AIE_DIR}/ironenv/bin/activate; \
 source ${AIE_MLIR_AIE_DIR}/utils/env_setup.sh > /dev/null; cd ${AIE_OUT}; \
-$PEANO_INSTALL_DIR/bin/clang++ -O2 --target=aie2p-none-unknown-elf -std=c++20 -DNRX=4 -DNL=1 \
+$PEANO_INSTALL_DIR/bin/clang++ -O2 --target=aie2p-none-unknown-elf -std=c++20 \
 -I${AIE_SRC} -I$MLIR_AIE_INSTALL_DIR/include -I$MLIR_AIE_INSTALL_DIR/aie_runtime_lib/AIE2P -Wno-attributes \
--Wno-deprecated-declarations -c ${AIE_SRC}/compact_kernel.cc -o compact.o; \
-python3 ${AIE_SRC}/nr_irx_aie.py > shared_ch_4rx.mlir; \
+-Wno-deprecated-declarations -c ${AIE_SRC}/nr_irx_aie_kernel.cc -o nr_irx_aie_kernel.o; \
+python3 ${AIE_SRC}/nr_irx_aie.py > nr_irx_aie.mlir; \
 aiecc.py --dynamic-objFifos --aie-generate-xclbin --aie-generate-npu-insts --no-xchesscc --no-xbridge \
---xclbin-name=shared_ch_4rx.xclbin --npu-insts-name=shared_ch_4rx_insts.bin shared_ch_4rx.mlir > shared_ch_4rx.log 2>&1"
-                     DEPENDS ${AIE_SRC}/nr_irx_aie.py ${AIE_SRC}/compact_kernel.cc ${AIE_SRC}/nr_irx_aie_kernel.cc
-                             ${AIE_SRC}/nr_irx_aie_rec.h
+--xclbin-name=nr_irx_aie.xclbin --npu-insts-name=nr_irx_aie_insts.bin nr_irx_aie.mlir > nr_irx_aie.log 2>&1"
+                     DEPENDS ${AIE_SRC}/nr_irx_aie.py ${AIE_SRC}/nr_irx_aie_kernel.cc ${AIE_SRC}/nr_irx_aie_rec.h
                      COMMENT "inner_rx_aie: NPU binaries (mlir-aie)"
                      VERBATIM)
   add_custom_target(inner_rx_aie_npu DEPENDS ${AIE_BIN})
